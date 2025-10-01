@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""
+Modular Workflow Pattern #1 
+
+Independent cluster (Nextflow/DSL2) and server-based (Python) workflow-spec & CLI
+
+Stages
+------
+1) generate_align_tasks.py          (pass-through CLI)
+2) align_task.py                    (parallel; one per align task record)
+3) generate_adjudication_tasks.py   (pass-through CLI)
+4) adjudicate_task.py               (parallel; one per adjudication task record)
+5) postprocess_task.py              (pass-through CLI)
+
+Inputs
+------
+--sequence <file>      : Input sequence (required)
+--project_dir <dir>    : Project directory (required; created if missing)
+--species <string>     : Species key/string (required)
+
+Artifacts (expected)
+--------------------
+{project_dir}/align_tasks.json
+{project_dir}/adjudication_tasks.json
+
+Notes
+-----
+- Each task record is expected to be a JSON object (dict). The script converts
+  each key/value pair into CLI flags for the task runner:
+    {"foo": "bar", "n": 5, "flag": true, "tags": ["a","b"]}
+  becomes:
+    --foo bar --n 5 --flag --tags a --tags b
+- For nested objects (dict values), the value is JSON-encoded and passed as:
+    --config '{"alpha":1,"beta":2}'
+- All subprocesses inherit this process environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import shlex
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Sequence, Tuple, Union
+
+# --------------------------------------------------------------------------------------
+# Logging
+# --------------------------------------------------------------------------------------
+
+logger = logging.getLogger("RepeatMasker")
+
+def configure_logging(level: str = "INFO") -> None:
+    handler = logging.StreamHandler(stream=sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(level.upper())
+
+
+# --------------------------------------------------------------------------------------
+# CLI utilities
+# --------------------------------------------------------------------------------------
+
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="RepeatMasker",
+        description="Local orchestrator for RepeatMasker-style workflow."
+    )
+    p.add_argument("--sequence", required=True, help="Input sequence file path.")
+    p.add_argument("--project_dir", required=True, help="Project directory path.")
+    p.add_argument("--species", required=True, help="Species identifier string.")
+    p.add_argument("--max-workers", type=int, default=os.cpu_count() or 4,
+                   help="Max parallel workers for task fan-out (default: CPU count).")
+    p.add_argument("--log-level", default="INFO",
+                   help="Logging level (DEBUG, INFO, WARNING, ERROR).")
+    return p.parse_args(argv)
+
+
+def ensure_dir(d: Union[str, Path]) -> Path:
+    dpath = Path(d)
+    if not dpath.exists():
+        dpath.mkdir(parents=True, exist_ok=True)
+        logger.info(f"Created project directory: {dpath}")
+    elif not dpath.is_dir():
+        raise RuntimeError(f"--project_dir exists but is not a directory: {dpath}")
+    return dpath
+
+
+def script_path(name: str) -> str:
+    """
+    Resolve a helper script either from the same directory as this file
+    or from PATH. Prefer local (repo) scripts for reproducibility.
+    """
+    here = Path(__file__).resolve().parent
+    local = here / name
+    if local.exists():
+        return str(local)
+    return name  # fall back to PATH
+
+
+def run_subprocess(cmd: List[str], cwd: Path | None = None) -> None:
+    """
+    Run a subprocess, streaming output to this process' stdout/stderr.
+    Raises CalledProcessError on non-zero exit.
+    """
+    logger.debug(f"Exec: {shlex.join(cmd)}")
+    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+
+# --------------------------------------------------------------------------------------
+# Task argument conversion
+# --------------------------------------------------------------------------------------
+
+JSONScalar = Union[str, int, float, bool, None]
+JSONValue = Union[JSONScalar, List[Any], Dict[str, Any]]
+
+def record_to_cli_args(rec: Dict[str, JSONValue]) -> List[str]:
+    """
+    Convert a JSON record dict into flat CLI args:
+      - scalar -> --key value  (bool true -> --key; false/None omitted)
+      - list   -> --key v1 --key v2 ...
+      - dict   -> --key '{"k":"v"}' (JSON-encoded)
+    Keys are converted to CLI flags as `--<key>`.
+    """
+    args: List[str] = []
+    for k, v in rec.items():
+        flag = f"--{k.replace('_', '-')}"
+        if isinstance(v, bool):
+            if v:
+                args.append(flag)
+            # skip false/None -> no flag
+        elif v is None:
+            continue
+        elif isinstance(v, (int, float, str)):
+            args.extend([flag, str(v)])
+        elif isinstance(v, list):
+            for item in v:
+                if isinstance(item, bool):
+                    if item:
+                        args.append(flag)
+                elif item is None:
+                    continue
+                else:
+                    args.extend([flag, str(item)])
+        elif isinstance(v, dict):
+            args.extend([flag, json.dumps(v, separators=(',', ':'))])
+        else:
+            # Fallback: JSON-encode unknown types
+            args.extend([flag, json.dumps(v, separators=(',', ':'))])
+    return args
+
+
+# --------------------------------------------------------------------------------------
+# Fan-out runners
+# --------------------------------------------------------------------------------------
+
+def run_align_tasks(project_dir: Path, base_cli: List[str], max_workers: int) -> None:
+    align_json = project_dir / "align_tasks.json"
+    if not align_json.exists():
+        raise FileNotFoundError(f"Expected align task file not found: {align_json}")
+
+    with align_json.open("r", encoding="utf-8") as fh:
+        records = json.load(fh)
+    if not isinstance(records, list):
+        raise ValueError(f"{align_json} must be a JSON array of task records")
+
+    if not records:
+        logger.info("No align tasks to run (align_tasks.json is empty).")
+        return
+
+    logger.info(f"Running {len(records)} align task(s) with up to {max_workers} workers...")
+
+    exe = script_path("align_task.py")
+    futures = []
+    errors: List[Tuple[int, Exception]] = []
+
+    def submit(executor: ThreadPoolExecutor, idx: int, rec: Dict[str, JSONValue]):
+        args = [exe] + base_cli + record_to_cli_args(rec)
+        return executor.submit(run_subprocess, args, None)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for i, rec in enumerate(records):
+            if not isinstance(rec, dict):
+                raise ValueError(f"Task record #{i} is not an object: {rec!r}")
+            futures.append((i, submit(ex, i, rec)))
+
+        for i, fut in futures:
+            try:
+                fut.result()
+            except Exception as e:
+                errors.append((i, e))
+
+    if errors:
+        msg = "\n".join(
+            f"- align task #{i} failed: {type(e).__name__}: {e}" for i, e in errors
+        )
+        raise RuntimeError(f"{len(errors)} align task(s) failed:\n{msg}")
+
+    logger.info("All align tasks completed successfully.")
+
+
+def run_adjudication_tasks(project_dir: Path, base_cli: List[str], max_workers: int) -> None:
+    adj_json = project_dir / "adjudication_tasks.json"
+    if not adj_json.exists():
+        raise FileNotFoundError(f"Expected adjudication task file not found: {adj_json}")
+
+    with adj_json.open("r", encoding="utf-8") as fh:
+        records = json.load(fh)
+    if not isinstance(records, list):
+        raise ValueError(f"{adj_json} must be a JSON array of task records")
+
+    if not records:
+        logger.info("No adjudication tasks to run (adjudication_tasks.json is empty).")
+        return
+
+    logger.info(f"Running {len(records)} adjudication task(s) with up to {max_workers} workers...")
+
+    exe = script_path("adjudicate_task.py")
+    futures = []
+    errors: List[Tuple[int, Exception]] = []
+
+    def submit(executor: ThreadPoolExecutor, idx: int, rec: Dict[str, JSONValue]):
+        args = [exe] + base_cli + record_to_cli_args(rec)
+        return executor.submit(run_subprocess, args, None)
+
+    # The use of a ThreadPoolExecutor here is acceptable because all the work
+    # happens in the subprocess, so the GIL is not a bottleneck.
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for i, rec in enumerate(records):
+            if not isinstance(rec, dict):
+                raise ValueError(f"Task record #{i} is not an object: {rec!r}")
+            futures.append((i, submit(ex, i, rec)))
+
+        for i, fut in futures:
+            try:
+                fut.result()
+            except Exception as e:
+                errors.append((i, e))
+
+    if errors:
+        msg = "\n".join(
+            f"- adjudication task #{i} failed: {type(e).__name__}: {e}" for i, e in errors
+        )
+        raise RuntimeError(f"{len(errors)} adjudication task(s) failed:\n{msg}")
+
+    logger.info("All adjudication tasks completed successfully.")
+
+
+# --------------------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------------------
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ns = parse_args(argv if argv is not None else sys.argv[1:])
+    configure_logging(ns.log_level)
+
+    logger.info("#")
+    logger.info("# RepeatMasker")
+    logger.info("#")
+    logger.info("#   [ Modular Workflow Pattern #1 ]")
+    logger.info("#")
+    logger.info("# Project directory: %s", Path(ns.project_dir).resolve())
+    logger.info("# Sequence file:     %s", Path(ns.sequence).resolve())
+    logger.info("# Species:           %s", ns.species)
+    logger.info("# Max workers:       %d", ns.max_workers)
+    logger.info("#")
+
+    sequence = Path(ns.sequence).resolve()
+    if not sequence.exists() or not sequence.is_file():
+        logger.error(f"--sequence does not exist or is not a file: {sequence}")
+        return 2
+
+    project_dir = ensure_dir(ns.project_dir)
+    # Make standard subdirs but don't fail if they exist
+    (project_dir / "results").mkdir(exist_ok=True)
+
+    # Base CLI to pass through to all child scripts
+    base_cli = [
+        "--sequence", str(sequence),
+        "--project_dir", str(project_dir),
+        "--species", str(ns.species),
+    ]
+
+    # 1) generate_align_tasks.py
+    logger.info("Stage 1/5: Generating align tasks...")
+    run_subprocess([script_path("generate_align_tasks.py")] + base_cli)
+
+    # 2) align_task.py (fan-out)
+    logger.info("Stage 2/5: Running align tasks (parallel)...")
+    run_align_tasks(project_dir, base_cli, ns.max_workers)
+
+    # 3) generate_adjudication_tasks.py
+    logger.info("Stage 3/5: Generating adjudication tasks...")
+    run_subprocess([script_path("generate_adjudication_tasks.py")] + base_cli)
+
+    # 4) adjudicate_task.py (fan-out)
+    logger.info("Stage 4/5: Running adjudication tasks (parallel)...")
+    run_adjudication_tasks(project_dir, base_cli, ns.max_workers)
+
+    # 5) postprocess_task.py
+    logger.info("Stage 5/5: Post-processing...")
+    run_subprocess([script_path("postprocess_task.py")] + base_cli)
+
+    logger.info("Workflow completed successfully.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as e:
+        logger.error(f"Command failed (rc={e.returncode}): {shlex.join(e.cmd)}")
+        sys.exit(e.returncode)
+    except Exception as e:
+        logger.error(f"ERROR: {type(e).__name__}: {e}")
+        sys.exit(1)
+

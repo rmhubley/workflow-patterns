@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+import argparse, json, os, re, shutil, subprocess, sys, logging, shlex, threading
+from pathlib import Path
+
+# Resolve to the directory where THIS file lives (handles symlinks)
+PROJECT_DIR = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
+
+# --------------------------- logging setup ---------------------------
+
+def configure_logging(level: str = "INFO", style: str = "plain", log_file: str | None = None):
+    """
+    Configure root logging.
+
+    style:
+      - 'plain'  -> bare messages (good when tools also print to tty)
+      - 'levels' -> "LEVEL: message"
+      - 'time'   -> "YYYY-mm-dd HH:MM:SS LEVEL module: message"
+
+    If log_file is provided, it gets a richer format independent of console.
+    """
+    level = level.upper()
+    root = logging.getLogger()
+    root.handlers[:] = []
+    root.setLevel(level)
+
+    # Console handler
+    console = logging.StreamHandler(stream=sys.stderr)
+    if style == "plain":
+        fmt = logging.Formatter("%(message)s")
+    elif style == "levels":
+        fmt = logging.Formatter("%(levelname)s: %(message)s")
+    else:  # time
+        fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s",
+                                datefmt="%Y-%m-%d %H:%M:%S")
+    console.setFormatter(fmt)
+    root.addHandler(console)
+
+    # Optional file handler with a rich format
+    if log_file:
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s [pid=%(process)d]: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S"))
+        root.addHandler(fh)
+
+# ------------------------ lightweight utilities ----------------------
+
+def which(cmd: str):
+    return shutil.which(cmd)
+
+def check_cmd(cmd: str, args=None, ok_rcs=(0,)):
+    if args is None:
+        args = ["-version"]
+    try:
+        proc = subprocess.run([cmd, *args],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE,
+                              text=True)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode in ok_rcs, out
+    except FileNotFoundError:
+        return False, f"{cmd} not found"
+
+# ------------------------ dependency validation ----------------------
+
+def validate_dependencies(profile: str, container: str):
+    # Nextflow
+    ok_nf, out_nf = check_cmd("nextflow", ["-version"])
+    if ok_nf:
+        logger.debug("Nextflow: ok")
+        if out_nf.strip():
+            logger.debug(out_nf.strip())
+    else:
+        if out_nf.strip():
+            logger.debug(out_nf.strip())
+        logger.critical("Nextflow not available on PATH.")
+        raise SystemExit(3)
+
+    # Java
+    ok_java, out_java = check_cmd("java", ["-version"])
+    if ok_java:
+        logger.debug("Java: ok")
+        if out_java.strip():
+            logger.debug(out_java.strip())
+    else:
+        if out_java.strip():
+            logger.debug(out_java.strip())
+        logger.critical("Java not available on PATH.")
+        raise SystemExit(3)
+
+    # Profiles
+    if profile == "slurm":
+        logger.debug("Profile 'slurm': checking sbatch/srun...")
+        miss = [x for x in ("sbatch", "srun") if not which(x)]
+        if miss:
+            logger.critical("Missing Slurm tools: %s", ", ".join(miss))
+            raise SystemExit(3)
+
+    elif profile == "k8s":
+        logger.debug("Profile 'k8s': checking kubectl...")
+        if not which("kubectl"):
+            logger.critical("kubectl not found for k8s profile.")
+            raise SystemExit(3)
+
+    elif profile == "aws":
+        logger.debug("Profile 'aws': checking aws cli...")
+        if not which("aws"):
+            logger.critical("aws CLI not found for aws profile.")
+            raise SystemExit(3)
+
+    # Containers
+    if container == "docker":
+        logger.debug("Container: checking Docker...")
+        if not which("docker"):
+            logger.critical("docker runtime requested but not found.")
+            raise SystemExit(3)
+
+    elif container == "apptainer":
+        logger.debug("Container: checking Apptainer/Singularity...")
+        if not (which("apptainer") or which("singularity")):
+            logger.critical("apptainer/singularity runtime requested but not found.")
+            raise SystemExit(3)
+
+# ------------------------ process execution --------------------------
+
+def _stream_lines(pipe, log_func):
+    try:
+        for line in iter(pipe.readline, ""):
+            if line:
+                log_func(line.rstrip("\n"))
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+def run_and_stream(cmd: list[str], env: dict | None = None, cwd: Path | None = None) -> int:
+    """
+    Run a command and stream stdout/stderr to logger in real time.
+    stdout -> logger.info
+    stderr -> logger.error
+    """
+    logger.debug("Executing: %s", shlex.join(cmd))
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        universal_newlines=True,
+    )
+
+    t_out = threading.Thread(target=_stream_lines, args=(proc.stdout, logger.info), daemon=True)
+    t_err = threading.Thread(target=_stream_lines, args=(proc.stderr, logger.error), daemon=True)
+    t_out.start(); t_err.start()
+    proc.wait()
+    t_out.join(); t_err.join()
+    return proc.returncode
+
+# ------------------------------ CLI ----------------------------------
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Thin Python wrapper for the Nextflow pipeline (always validates deps first)."
+    )
+    p.add_argument("--sequence", required=True, type=Path, help="Path to sequence file")
+    p.add_argument("--project_dir", required=True, type=Path,
+                   help="Top-level run directory (will hold work/, results/, logs)")
+    p.add_argument("--species", required=True, help="Species parameter")
+    p.add_argument("--profile", choices=["local","slurm","k8s","aws"], default="local",
+                   help="Execution profile")
+    p.add_argument("--container", choices=["none","docker","apptainer"], default="none",
+                   help="Container runtime")
+    p.add_argument("--nf-arg", action="append", default=[],
+                   help='Additional raw Nextflow args, e.g. --nf-arg "-resume"')
+
+    # Logging controls
+    p.add_argument("-l", "--log-level", default="INFO",
+                   help="Logging level (DEBUG, INFO, WARNING, ERROR)")
+    p.add_argument("--log-style", choices=["plain","levels","time"], default="plain",
+                   help="Console log style")
+    p.add_argument("--log-file", type=Path, default=None,
+                   help="Optional log file (always uses rich format)")
+
+    args = p.parse_args()
+    configure_logging(args.log_level, args.log_style,
+                      str(args.log_file) if args.log_file else None)
+
+    # --------- Validate inputs ----------
+    seq_path = args.sequence.expanduser().resolve()
+    if not seq_path.exists():
+        logger.critical("[error] sequence file not found: %s", seq_path)
+        sys.exit(2)
+
+    prjdir = args.project_dir.expanduser().resolve()
+    (prjdir/ "work").mkdir(parents=True, exist_ok=True)
+    (prjdir/ "results").mkdir(parents=True, exist_ok=True)
+
+
+    # --------- Validate dependencies ----------
+    validate_dependencies(args.profile, args.container)
+
+    # --------- Ready to run Nextflow ----------
+    os.chdir(prjdir)
+
+    profiles = [args.profile]
+    if args.container == "docker":
+        profiles.append("docker")
+    elif args.container == "apptainer":
+        profiles.append("apptainer")
+    profiles_str = ",".join(profiles)
+
+    work_dir = prjdir / "work"
+    results_dir = prjdir / "results"
+
+    nf_cmd = [
+        "nextflow", "run", str(PROJECT_DIR / "main.nf"),
+        "-profile", profiles_str,
+        "-work-dir", str(work_dir),
+        "--sequence", str(seq_path),
+        "--species", args.species,
+        "--project_dir", str(results_dir),
+    ]
+    for raw in args.nf_arg:
+        # allow --nf-arg "-resume -with-report report.html"
+        nf_cmd.extend(shlex.split(raw))
+
+    env = os.environ.copy()
+    env["NXF_WORK"] = str(work_dir)
+
+    logger.info("#\n# RepeatMasker [framework prototype]\n#")
+    logger.info("# A python-based front-end, and processing\n# steps orchestrated by Nextflow.\n#")
+    logger.info("Output directory: %s", prjdir)
+
+    #rc = run_and_stream(nf_cmd, env=env, cwd=prjdir)
+    rc = subprocess.call(nf_cmd, env=env)
+
+    logger.info("Run Complete")
+    sys.exit(rc)
+
+if __name__ == "__main__":
+    main()
