@@ -8,8 +8,7 @@ Notebook on the development of a modular workflow pattern for RepeatMasker
 parallel steps of RepeatMasker.  These are primarily in the areas of 
 sequence alignment and alignment adjudication.
 - Minimize dependencies and installation complexity for users.
-- Provide a user-friendly command-line interface (CLI) and logging facilities
-for manual runs.
+- Provide a user-friendly command-line interface (CLI) and logging facilities.
 - Support the user of RepeatMasker as a module in a more complex analysis pipeline.
 - Store/maintain the provenance of workflow runs to support reproducibility and
 incremental updates.
