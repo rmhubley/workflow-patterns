@@ -33,10 +33,10 @@ system for input/output.
 ## Patterns
 
 1. Dual Orchestrators/CLIs
-     /modular-workflow-pattern-1/README.md
+     - /modular-workflow-pattern-1/README.md
 2. Single Orchestrator - heavy CLI wrapper
-     /modular-workflow-pattern-2/README.md
+     - /modular-workflow-pattern-2/README.md
 3. Single Orchestrator - light CLI wrapper
-     /modular-workflow-pattern-3/README.md
+     - /modular-workflow-pattern-3/README.md
 
 
